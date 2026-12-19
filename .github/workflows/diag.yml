@@ -6,41 +6,33 @@ jobs:
   diag:
     runs-on: ubuntu-24.04
     steps:
-      - name: Fetch page and scripts
+      - uses: actions/checkout@v5
+      - name: Test Kotlin reader against the live page
         run: |
-          mkdir out && cd out
-          UA="Mozilla/5.0 (Linux; Android) IqamaTimesWidget"
-          BUA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
-          curl -sSL -A "$UA" -H "Accept-Language: en-GB" -D page.headers -o page.html https://mawaqit.net/en/alfalah-braintree
-          curl -sSL -A "$BUA" -H "Accept-Language: en-GB" -o page_browser.html https://mawaqit.net/en/alfalah-braintree
-          curl -sSL -A "$UA" -o mobile.html https://mawaqit.net/en/m/alfalah-braintree
-          wc -c *.html
-          echo "== script srcs"; grep -oE '<script[^>]*src="[^"]+"' page.html | tee srcs.txt
-          echo "== inline script heads"; python3 - <<'PY'
-          import re
-          h=open('page.html',encoding='utf8',errors='replace').read()
-          for m in re.finditer(r'<script(?![^>]*src)[^>]*>(.*?)</script>',h,re.S):
-              s=m.group(1).strip()
-              print('---',len(s)); print(s[:600])
-          for k in ['calendar','iqama','confData','uuid','api/','fetch(','times']:
-              print('==',k,[h[max(0,i.start()-80):i.start()+120] for i in re.finditer(re.escape(k),h)][:4])
-          PY
-          i=0
-          for s in $(grep -oE 'src="[^"]+\.js[^"]*"' page.html | sed 's/src="//;s/"$//'); do
-            case "$s" in http*) u="$s";; //*) u="https:$s";; *) u="https://mawaqit.net$s";; esac
-            i=$((i+1)); curl -sSL -A "$BUA" -o "js$i.js" "$u"; echo "$i $u $(wc -c < js$i.js)"
-            grep -oE '.{0,120}(api/[0-9.]+/[^"'"'"' ]*|/times|calendar|confData).{0,120}' "js$i.js" | head -25
-          done
-      - name: Payload decoder
-        run: |
-          cd out
-          grep -oE '.{0,400}screen-payload.{0,900}' js12.js
-          python3 - <<'PY'
-          import re
-          h=open('page.html',encoding='utf8').read()
-          m=re.search(r'<script[^>]*id="screen-payload"[^>]*>',h); print('TAG',m.group(0) if m else None)
-          PY
-      - uses: actions/upload-artifact@v5
-        with:
-          name: diag
-          path: out
+          which kotlinc && kotlinc -version 2>&1 | tail -1
+          mkdir t && cd t
+          curl -sSLo json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
+          cp ../phone/src/main/java/uk/iqama/widget/Mawaqit.kt .
+          cat > Stubs.kt <<'K'
+          package uk.iqama.widget
+          data class Prayer(val key: String, val athan: Int?, val iqamah: Int?)
+          object PrayerTimes { fun isUsable(l: List<Prayer>) = l.count { it.athan != null } >= 4 }
+          K
+          cat > Main.kt <<'K'
+          import uk.iqama.widget.Mawaqit
+          import java.util.Calendar
+          fun main() {
+              for (slug in listOf("alfalah-braintree", "masjid-al-falah-coventry")) {
+                  try {
+                      val now = Calendar.getInstance()
+                      val next = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+                      val (a, b) = Mawaqit.fetchDays(Mawaqit.PREFIX + slug, now, next)
+                      println("$slug OK name=${a.name}")
+                      a.prayers.forEach { println("  ${it.key} ${it.athan?.let{"%02d:%02d".format(it/60,it%60)}} ${it.iqamah?.let{"%02d:%02d".format(it/60,it%60)}}") }
+                      println("  tomorrow: ${b?.prayers?.size}")
+                  } catch (e: Throwable) { println("$slug FAIL ${e.message}") }
+              }
+          }
+          K
+          kotlinc Stubs.kt Mawaqit.kt Main.kt -cp json.jar -include-runtime -d t.jar 2>&1 | grep -v warning | head -30
+          java -cp t.jar:json.jar MainKt
