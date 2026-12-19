@@ -40,13 +40,17 @@ object Mawaqit {
             val html = try { download(address) } catch (e: Throwable) {
                 notes += "${if (address.contains("/m/")) "mobile" else "page"}: ${e.message}"; continue
             }
-            val raw = extractConfData(html)
+            val raw = extractConfData(html) ?: decodePayload(html)
             if (raw != null) {
                 try { return JSONObject(raw) } catch (e: Throwable) { notes += "bad data" }
             } else {
                 val kb = html.length / 1024
                 notes += "${if (address.contains("/m/")) "mobile" else "page"} ${kb}KB" +
-                    if (html.contains("confData")) ", confData unreadable" else ", no confData"
+                    when {
+                        html.contains("screen-payload") -> ", payload unreadable"
+                        html.contains("confData") -> ", confData unreadable"
+                        else -> ", no confData"
+                    }
             }
         }
         error("Times not found on the Mawaqit page (${notes.joinToString("; ")})")
@@ -166,6 +170,58 @@ object Mawaqit {
             i++
         }
         return null
+    }
+
+    /** The key Mawaqit's site uses to scramble the timetable (from its screen-payload script, Dec 2026). */
+    private const val PAYLOAD_KEY = "k3Yq9vT2mW8xR4pL7nB1cZ6hJ0sD5fGa"
+    @Volatile private var learnedKey: String? = null
+
+    /**
+     * Since Dec 2026 the page carries the timetable scrambled in
+     * `<script id="screen-payload">`: base64, then from byte 16 on, each byte XOR the
+     * first 16 bytes (repeating) XOR a 32-character key. If the key has changed, it's read
+     * from the site's own scripts.
+     */
+    fun decodePayload(html: String): String? {
+        val m = Regex("""<script[^>]*id=["']screen-payload["'][^>]*>([\s\S]*?)</script>""").find(html) ?: return null
+        val bytes = try {
+            java.util.Base64.getMimeDecoder().decode(m.groupValues[1].trim())
+        } catch (_: Throwable) { return null }
+        val keys = listOfNotNull(learnedKey, PAYLOAD_KEY).distinct()
+        for (k in keys) unscramble(bytes, k)?.let { return it }
+        for (k in keysFromScripts(html)) {
+            unscramble(bytes, k)?.let { learnedKey = k; return it }
+        }
+        return null
+    }
+
+    fun unscramble(b: ByteArray, key: String): String? {
+        if (b.size <= 16 || key.length != 32) return null
+        val out = ByteArray(b.size - 16)
+        for (s in 16 until b.size) {
+            val o = s - 16
+            out[o] = (b[s].toInt() xor b[o % 16].toInt() xor key[o % 32].code).toByte()
+        }
+        val text = String(out, Charsets.UTF_8).trim()
+        return text.takeIf { it.startsWith("{") && it.contains("calendar") }
+    }
+
+    /** 32-character strings in whichever of the page's scripts reads screen-payload. */
+    private fun keysFromScripts(html: String): List<String> {
+        val found = mutableListOf<String>()
+        for (src in Regex("""<script[^>]*src=["']([^"']+\.js[^"']*)["']""").findAll(html).map { it.groupValues[1] }) {
+            val url = when {
+                src.startsWith("http") -> src
+                src.startsWith("//") -> "https:$src"
+                else -> "https://mawaqit.net" + (if (src.startsWith("/")) src else "/$src")
+            }
+            if (!url.contains("mawaqit")) continue
+            val js = try { download(url) } catch (_: Throwable) { continue }
+            if (!js.contains("screen-payload")) continue
+            found += Regex(""""([A-Za-z0-9]{32})"""").findAll(js).map { it.groupValues[1] }
+            break
+        }
+        return found.distinct()
     }
 
     /** Reads a JavaScript string literal ('...' or "...") starting at [start] and unescapes it. */
