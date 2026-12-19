@@ -31,6 +31,15 @@ jobs:
             i=$((i+1)); curl -sSL -A "$BUA" -o "js$i.js" "$u"; echo "$i $u $(wc -c < js$i.js)"
             grep -oE '.{0,120}(api/[0-9.]+/[^"'"'"' ]*|/times|calendar|confData).{0,120}' "js$i.js" | head -25
           done
+      - name: Payload decoder
+        run: |
+          cd out
+          grep -oE '.{0,400}screen-payload.{0,900}' js12.js
+          python3 - <<'PY'
+          import re
+          h=open('page.html',encoding='utf8').read()
+          m=re.search(r'<script[^>]*id="screen-payload"[^>]*>',h); print('TAG',m.group(0) if m else None)
+          PY
       - uses: actions/upload-artifact@v5
         with:
           name: diag
