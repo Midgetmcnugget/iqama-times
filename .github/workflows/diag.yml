@@ -11,7 +11,7 @@ jobs:
         run: |
           which kotlinc && kotlinc -version 2>&1 | tail -1
           mkdir t && cd t
-          curl -sSLo json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
+          curl -fsSLo json.jar https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar; ls -la json.jar; unzip -l json.jar | tail -1
           cp ../phone/src/main/java/uk/iqama/widget/Mawaqit.kt .
           cat > Stubs.kt <<'K'
           package uk.iqama.widget
@@ -34,5 +34,5 @@ jobs:
               }
           }
           K
-          kotlinc Stubs.kt Mawaqit.kt Main.kt -cp json.jar -include-runtime -d t.jar 2>&1 | grep -v warning | head -30
+          kotlinc Stubs.kt Mawaqit.kt Main.kt -cp json.jar -include-runtime -d t.jar 2>&1 | grep -v "^warning\|warning:" | head -40
           java -cp t.jar:json.jar MainKt
