@@ -18,7 +18,7 @@ import java.util.Calendar
  */
 object Mawaqit {
     const val PREFIX = "mawaqit:"
-    private const val MAX_BYTES = 6 * 1024 * 1024
+    private const val MAX_BYTES = 32 * 1024 * 1024
 
     fun isMawaqit(key: String) = key.startsWith(PREFIX)
 
@@ -27,12 +27,40 @@ object Mawaqit {
 
     fun pageUrl(key: String) = "https://mawaqit.net/en/${slugOf(key)}"
 
+    /** The lighter mobile page, tried when the main page doesn't carry the timetable. */
+    fun mobileUrl(key: String) = "https://mawaqit.net/en/m/${slugOf(key)}"
+
+    /**
+     * Downloads the page (then the mobile page) and returns its confData. On failure the error
+     * says what was seen, so the settings screen shows why.
+     */
+    private fun loadConf(key: String): JSONObject {
+        val notes = mutableListOf<String>()
+        for (address in listOf(pageUrl(key), mobileUrl(key))) {
+            val html = try { download(address) } catch (e: Throwable) {
+                notes += "${if (address.contains("/m/")) "mobile" else "page"}: ${e.message}"; continue
+            }
+            val raw = extractConfData(html)
+            if (raw != null) {
+                try { return JSONObject(raw) } catch (e: Throwable) { notes += "bad data" }
+            } else {
+                val kb = html.length / 1024
+                notes += "${if (address.contains("/m/")) "mobile" else "page"} ${kb}KB" +
+                    if (html.contains("confData")) ", confData unreadable" else ", no confData"
+            }
+        }
+        error("Times not found on the Mawaqit page (${notes.joinToString("; ")})")
+    }
+
     data class Result(val name: String?, val prayers: List<Prayer>)
 
     /** One download, two days: [day] (must work) and [next] (null if the timetable lacks it). */
     fun fetchDays(key: String, day: Calendar, next: Calendar): Pair<Result, Result?> {
-        val html = download(pageUrl(key))
-        val json = JSONObject(extractConfData(html) ?: error("Times not found on the Mawaqit page"))
+        val json = try { loadConf(key) } catch (e: Throwable) {
+            // Last resort: Mawaqit's search, which gives today's times only.
+            fetchFromSearch(key)?.let { return it to null }
+            throw e
+        }
         val first = parse(json, day)
         val second = try { parse(json, next) } catch (_: Throwable) { null }
         return first to second
@@ -40,9 +68,11 @@ object Mawaqit {
 
     /** Downloads and reads today's times. Blocks: call off the main thread. Throws with a short reason on failure. */
     fun fetch(key: String, today: Calendar = Calendar.getInstance()): Result {
-        val html = download(pageUrl(key))
-        val json = extractConfData(html) ?: error("Times not found on the Mawaqit page")
-        return parse(JSONObject(json), today)
+        val json = try { loadConf(key) } catch (e: Throwable) {
+            fetchFromSearch(key)?.let { return it }
+            throw e
+        }
+        return parse(json, today)
     }
 
     fun download(address: String, json: Boolean = false): String {
@@ -91,27 +121,44 @@ object Mawaqit {
     }
 
     /**
-     * Finds `confData = {...}` in the page and returns the JSON object, matching braces so that
-     * semicolons or braces inside text (e.g. announcements) don't cut it short.
+     * Finds the confData object in the page, however it's written: `var/let/const confData = {...}`,
+     * `window.confData = {...}`, `confData = {...}`, or `confData = JSON.parse("...")`.
+     * Braces are matched so that braces inside text (e.g. announcements) don't cut it short.
      */
     fun extractConfData(html: String): String? {
-        val m = Regex("""(?:var|let|const)\s+confData\s*=\s*\{""").find(html) ?: return null
-        val start = m.range.last  // the opening brace
+        val re = Regex("""confData["']?\s*[=:]\s*""")
+        for (m in re.findAll(html)) {
+            var i = m.range.last + 1
+            if (i >= html.length) continue
+            if (html.startsWith("JSON.parse(", i)) {
+                i += "JSON.parse(".length
+                while (i < html.length && html[i].isWhitespace()) i++
+                val literal = readJsString(html, i) ?: continue
+                if (literal.trimStart().startsWith("{")) return literal
+                continue
+            }
+            if (html[i] != '{') continue
+            matchBraces(html, i)?.let { return it }
+        }
+        return null
+    }
+
+    private fun matchBraces(html: String, start: Int): String? {
         var depth = 0
-        var inString = false
+        var quote = 0.toChar()
         var escaped = false
         var i = start
         while (i < html.length) {
             val ch = html[i]
-            if (inString) {
+            if (quote != 0.toChar()) {
                 when {
                     escaped -> escaped = false
                     ch == '\\' -> escaped = true
-                    ch == '"' -> inString = false
+                    ch == quote -> quote = 0.toChar()
                 }
             } else {
                 when (ch) {
-                    '"' -> inString = true
+                    '"' -> quote = '"'
                     '{' -> depth++
                     '}' -> { depth--; if (depth == 0) return html.substring(start, i + 1) }
                 }
@@ -119,6 +166,88 @@ object Mawaqit {
             i++
         }
         return null
+    }
+
+    /** Reads a JavaScript string literal ('...' or "...") starting at [start] and unescapes it. */
+    private fun readJsString(html: String, start: Int): String? {
+        val q = html.getOrNull(start) ?: return null
+        if (q != '"' && q != '\'') return null
+        val sb = StringBuilder()
+        var i = start + 1
+        while (i < html.length) {
+            val ch = html[i]
+            if (ch == q) return sb.toString()
+            if (ch == '\\' && i + 1 < html.length) {
+                val n = html[i + 1]
+                when (n) {
+                    'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r')
+                    'b' -> sb.append('\b'); 'f' -> sb.append('\u000C'); '/' -> sb.append('/')
+                    'u' -> {
+                        val hex = html.substring(i + 2, minOf(i + 6, html.length))
+                        hex.toIntOrNull(16)?.let { sb.append(Char(it)) }
+                        i += 4
+                    }
+                    else -> sb.append(n)
+                }
+                i += 2
+                continue
+            }
+            sb.append(ch)
+            i++
+        }
+        return null
+    }
+
+    /**
+     * Today's times from Mawaqit's public search (the one its website uses), matching the slug.
+     * Null if the search doesn't have the mosque or its times.
+     */
+    fun fetchFromSearch(key: String): Result? = try {
+        val slug = slugOf(key)
+        val word = slug.split('-', '_').filter { it.length >= 3 }.joinToString(" ").ifBlank { slug }
+        val body = download(
+            "https://mawaqit.net/api/2.0/mosque/search?word=" + java.net.URLEncoder.encode(word, "UTF-8"),
+            json = true
+        ).trim()
+        val list = if (body.startsWith("[")) JSONArray(body) else JSONObject(body).let {
+            it.optJSONArray("data") ?: it.optJSONArray("mosques") ?: it.optJSONArray("results") ?: JSONArray()
+        }
+        var found: JSONObject? = null
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            if (o.optString("slug").equals(slug, ignoreCase = true)) { found = o; break }
+        }
+        found?.let { parseSearchItem(it) }?.takeIf { PrayerTimes.isUsable(it.prayers) }
+    } catch (_: Throwable) { null }
+
+    /** A search result: times = 5 (or 6, with shuruq second) adhan times; iqama = 5 entries. */
+    fun parseSearchItem(o: JSONObject): Result? {
+        val t = o.optJSONArray("times") ?: return null
+        val adhan = (0 until t.length()).map { toMinutes(t.optString(it)) }
+        val six = adhan.size >= 6
+        if (adhan.size < 5) return null
+        val fajr = adhan[0]
+        val shuruq = if (six) adhan[1] else toMinutes(o.optString("shuruq"))
+        val rest = if (six) adhan.subList(2, 6) else adhan.subList(1, 5)
+        val iqama = o.optJSONArray("iqama")
+        fun iq(i: Int, athan: Int?): Int? {
+            val raw = iqama?.optString(i)?.trim().orEmpty()
+            if (raw.isEmpty() || raw == "null" || athan == null) return null
+            if (raw.startsWith("+")) return raw.drop(1).toIntOrNull()?.let { athan + it }
+            return toMinutes(raw)
+        }
+        val prayers = mutableListOf(
+            Prayer("FAJR", fajr, iq(0, fajr)),
+            Prayer("SHURUQ", shuruq, null),
+            Prayer("DHUHR", rest[0], iq(1, rest[0])),
+            Prayer("ASR", rest[1], iq(2, rest[1])),
+            Prayer("MAGHRIB", rest[2], iq(3, rest[2])),
+            Prayer("ISHA", rest[3], iq(4, rest[3])),
+        )
+        toMinutes(o.optString("jumua"))?.let { prayers.add(Prayer("JUMUAH1", rest[0], it)) }
+        toMinutes(o.optString("jumua2"))?.let { prayers.add(Prayer("JUMUAH2", rest[0], it)) }
+        val name = listOf(o.optString("label"), o.optString("name")).firstOrNull { it.isNotBlank() && it != "null" }
+        return Result(name, prayers)
     }
 
     /** Turns confData into today's prayers (the same shape the Masjidbox reader produces). */
